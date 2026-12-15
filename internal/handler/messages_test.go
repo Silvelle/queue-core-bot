@@ -34,6 +34,8 @@ func TestEveryModelErrorHasText(t *testing.T) {
 		model.ErrDrawPending,
 		model.ErrDrawPublished,
 		model.ErrRandomOrder,
+		model.ErrRandomAddPosition,
+		model.ErrInvalidParticipantName,
 	}
 	seen := make(map[string]error)
 	for _, err := range all {

@@ -31,10 +31,12 @@ type Queue struct {
 	Entries    []Entry
 }
 
-// Entry is one user's registration or place in a queue.
+// Entry is one registration or place in a queue. Manual entries have a
+// queue-local negative UserID, not a Telegram account.
 type Entry struct {
-	UserID   int64
-	JoinedAt time.Time
+	UserID     int64
+	JoinedAt   time.Time
+	ManualName string
 }
 
 func (q Queue) AwaitingDraw() bool {

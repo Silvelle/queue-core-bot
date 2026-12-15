@@ -51,7 +51,7 @@ func TestRandomQueueWorkflow(t *testing.T) {
 	_, err = s.Place(ctx, q.ID, 2, 1)
 	check(err, model.ErrRandomOrder)
 	_, err = s.Add(ctx, q.ID, 1, AtEnd)
-	check(err, model.ErrRandomOrder)
+	check(err, model.ErrUnknownUser)
 	_, err = s.ToEnd(ctx, q.ID, 2)
 	check(err, model.ErrRandomOrder)
 	for i, user := range []int64{1, 4} {
@@ -70,6 +70,51 @@ func TestRandomQueueWorkflow(t *testing.T) {
 	}
 	if got, want := ids(t, s, q.ID), []int64{draw[1], 1, 4, draw[0]}; !slices.Equal(got, want) {
 		t.Fatalf("after rejoin: %v, want %v", got, want)
+	}
+}
+
+func TestAddToRandomQueue(t *testing.T) {
+	ctx := context.Background()
+	s := New(memory.New())
+	known(t, s, 2, 3, 4)
+	q, err := s.CreateRandom(ctx, chatID, 0, "Lab", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetSignup(ctx, q.ID, 2, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Add(ctx, q.ID, 3, 1); !errors.Is(err, model.ErrRandomAddPosition) {
+		t.Fatalf("add to a specified position during signup: %v", err)
+	}
+	if p, err := s.Add(ctx, q.ID, 3, AtEnd); err != nil || p.To != 2 {
+		t.Fatalf("add to signup list: %+v, %v", p, err)
+	}
+	if _, err := s.Add(ctx, q.ID, 3, AtEnd); !errors.Is(err, model.ErrTargetInQueue) {
+		t.Fatalf("duplicate add: %v", err)
+	}
+	roster, err := s.Queue(ctx, q.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names, err := s.Names(ctx, roster); err != nil || names[2] == "" || names[3] == "" {
+		t.Fatalf("signup roster names: %v, %v", names, err)
+	}
+	if err := s.PublishDraw(ctx, q.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	draw := ids(t, s, q.ID)
+	if !slices.Equal(slices.Sorted(slices.Values(draw)), []int64{2, 3}) {
+		t.Fatalf("draw should include the person added manually: %v", draw)
+	}
+	if _, err := s.Add(ctx, q.ID, 4, 1); !errors.Is(err, model.ErrRandomAddPosition) {
+		t.Fatalf("add to a specified position after draw: %v", err)
+	}
+	if p, err := s.Add(ctx, q.ID, 4, AtEnd); err != nil || p.To != 3 {
+		t.Fatalf("add after draw: %+v, %v", p, err)
+	}
+	if got, want := ids(t, s, q.ID), append(draw, 4); !slices.Equal(got, want) {
+		t.Fatalf("after manual add: %v, want %v", got, want)
 	}
 }
 

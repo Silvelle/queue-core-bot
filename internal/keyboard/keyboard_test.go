@@ -99,11 +99,11 @@ func TestRandomBoardButtons(t *testing.T) {
 		want  map[callbacks.Action]string
 	}{
 		{model.QueueSignup, map[callbacks.Action]string{
-			callbacks.Signup: "Планирую защищаться", callbacks.CancelSignup: "Отменить запись",
+			callbacks.Signup: "Записаться", callbacks.CancelSignup: "Отменить запись",
 			callbacks.PublishDraw: "Перемешать и опубликовать",
 		}},
 		{model.QueuePublished, map[callbacks.Action]string{
-			callbacks.Join: "Встать в конец", callbacks.Leave: "Выйти", callbacks.Where: "Где я?",
+			callbacks.Join: "Записаться", callbacks.Leave: "Выйти", callbacks.Where: "Где я?",
 		}},
 	}
 	for _, tt := range tests {

@@ -98,7 +98,7 @@ func (s *Service) Queue(ctx context.Context, queueID int64) (model.Queue, error)
 }
 
 // OpenQueues returns the open queues of a chat's topic; threadID is 0 for a
-// group without topics.
+// group without topics. Storage lists queues in creation (ID) order.
 func (s *Service) OpenQueues(ctx context.Context, chatID int64, threadID int) ([]model.Queue, error) {
 	return s.store.OpenQueues(ctx, chatID, threadID)
 }
@@ -269,8 +269,9 @@ func swap(q *model.Queue, userID, targetID int64) (Swapped, error) {
 
 // Removed describes a finished /delete, for the public line.
 type Removed struct {
-	UserID int64
-	From   int
+	UserID     int64
+	From       int
+	ManualName string
 }
 
 // Remove takes a person out of the queue: /delete <who>, where who is a
@@ -278,16 +279,16 @@ type Removed struct {
 func (s *Service) Remove(ctx context.Context, queueID, who int64) (Removed, error) {
 	var res Removed
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
-		if q.AwaitingDraw() {
-			return model.ErrDrawPending
-		}
 		userID := resolve(q, who)
 		i := index(q, userID)
+		if q.AwaitingDraw() && (i < 0 || q.Entries[i].ManualName == "") {
+			return model.ErrDrawPending
+		}
 		if i < 0 {
 			return model.ErrTargetNotInQueue
 		}
+		res = Removed{UserID: userID, From: i + 1, ManualName: q.Entries[i].ManualName}
 		q.Entries = slices.Delete(q.Entries, i, i+1)
-		res = Removed{UserID: userID, From: i + 1}
 		return nil
 	})
 	return res, err
@@ -343,44 +344,62 @@ func (s *Service) Place(ctx context.Context, queueID, who int64, to int) (Placed
 // Add puts someone who isn't in the queue at position to, for example after
 // "Выйти" by mistake, or for someone who can't press the button: /add <who>
 // [position]. Everyone from that position on moves down by one; with to set
-// to AtEnd, the person goes last. They must be someone the bot knows, so a
+// to AtEnd, the person goes last. Random queues only allow adding at the end.
+// The person must be someone the bot knows, so a
 // mistyped ID can't add a stranger; the handler makes chat members known by
 // asking Telegram.
 func (s *Service) Add(ctx context.Context, queueID, userID int64, to int) (Placed, error) {
 	var res Placed
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
-		if q.Phase != model.QueueOrdinary {
-			return model.ErrRandomOrder
-		}
-		if index(q, userID) >= 0 {
-			return model.ErrTargetInQueue
-		}
-		if to == AtEnd {
-			to = len(q.Entries) + 1
-		}
-		if to < 1 || to > len(q.Entries)+1 {
-			return model.ErrInvalidPosition
-		}
-		if _, err := s.store.User(ctx, userID); errors.Is(err, model.ErrNotFound) {
-			return model.ErrUnknownUser
-		} else if err != nil {
-			return err
-		}
-
-		q.Entries = slices.Insert(q.Entries, to-1, model.Entry{UserID: userID, JoinedAt: s.now()})
-		res = Placed{UserID: userID, To: to}
-		return nil
+		var err error
+		res, err = s.addAccount(ctx, q, userID, to)
+		return err
 	})
 	return res, err
 }
 
+func (s *Service) addAccount(ctx context.Context, q *model.Queue, userID int64, to int) (Placed, error) {
+	if q.Phase != model.QueueOrdinary && to != AtEnd {
+		return Placed{}, model.ErrRandomAddPosition
+	}
+	if index(q, userID) >= 0 {
+		return Placed{}, model.ErrTargetInQueue
+	}
+	if to == AtEnd {
+		to = len(q.Entries) + 1
+	}
+	if to < 1 || to > len(q.Entries)+1 {
+		return Placed{}, model.ErrInvalidPosition
+	}
+	if _, err := s.store.User(ctx, userID); errors.Is(err, model.ErrNotFound) {
+		return Placed{}, model.ErrUnknownUser
+	} else if err != nil {
+		return Placed{}, err
+	}
+	q.Entries = slices.Insert(q.Entries, to-1, model.Entry{UserID: userID, JoinedAt: s.now()})
+	return Placed{UserID: userID, To: to}, nil
+}
+
 // Close freezes the queue. Closing twice returns model.ErrQueueClosed.
 func (s *Service) Close(ctx context.Context, queueID int64) error {
-	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
-		q.Closed = true
+	return s.CloseQueues(ctx, []int64{queueID})
+}
+
+// CloseQueues closes the selected queues without renumbering between targets.
+func (s *Service) CloseQueues(ctx context.Context, queueIDs []int64) error {
+	if len(queueIDs) == 0 {
 		return nil
-	})
-	return err
+	}
+	ids := slices.Clone(queueIDs)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	// Updates and closures share these locks. Acquiring them consistently
+	// prevents deadlocks between batches that overlap.
+	for _, id := range ids {
+		unlock := s.lock(id)
+		defer unlock()
+	}
+	return s.store.CloseQueues(ctx, ids)
 }
 
 // UserByUsername finds a known user by their Telegram username, without
@@ -398,11 +417,12 @@ func (s *Service) SaveUser(ctx context.Context, u model.User) error {
 // Names returns the full name of everyone in the queue, for drawing the
 // board. Users the bot never saw are left out.
 func (s *Service) Names(ctx context.Context, q model.Queue) (map[int64]string, error) {
-	if q.AwaitingDraw() {
-		return nil, nil
-	}
 	names := make(map[int64]string, len(q.Entries))
 	for _, e := range q.Entries {
+		if e.ManualName != "" {
+			names[e.UserID] = e.ManualName
+			continue
+		}
 		u, err := s.store.User(ctx, e.UserID)
 		if errors.Is(err, model.ErrNotFound) {
 			continue

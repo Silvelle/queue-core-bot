@@ -1,6 +1,7 @@
 package render
 
 import (
+	"fmt"
 	"html"
 	"strings"
 
@@ -12,8 +13,8 @@ import (
 // it only changes when a queue is opened or closed, not on every press.
 //
 //	<b>Доступные очереди:</b>
-//	- Практика 4
-//	- Лаб 2
+//	- #7 Практика 4
+//	- #8 Лаб 2
 func Index(open []model.Queue) string {
 	if len(open) == 0 {
 		return "Открытых очередей нет.\nСоздайте новую: /new " + html.EscapeString("<название>")
@@ -21,8 +22,8 @@ func Index(open []model.Queue) string {
 
 	var b strings.Builder
 	b.WriteString("<b>Доступные очереди:</b>")
-	for _, q := range open {
-		b.WriteString("\n- " + html.EscapeString(q.Name))
+	for i, q := range open {
+		fmt.Fprintf(&b, "\n- #%d %s", i+1, html.EscapeString(q.Name))
 	}
 	return b.String()
 }

@@ -24,12 +24,12 @@ func Board(q model.Queue) *models.InlineKeyboardMarkup {
 	switch q.Phase {
 	case model.QueueSignup:
 		rows = [][]models.InlineKeyboardButton{
-			{b("Планирую защищаться", callbacks.Signup), b("Отменить запись", callbacks.CancelSignup)},
+			{b("Записаться", callbacks.Signup), b("Отменить запись", callbacks.CancelSignup)},
 			{b("Перемешать и опубликовать", callbacks.PublishDraw)},
 		}
 	case model.QueuePublished:
 		rows = [][]models.InlineKeyboardButton{
-			{b("Встать в конец", callbacks.Join), b("Выйти", callbacks.Leave)},
+			{b("Записаться", callbacks.Join), b("Выйти", callbacks.Leave)},
 			{b("Где я?", callbacks.Where)},
 		}
 	default:

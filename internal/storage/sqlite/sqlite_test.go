@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -65,6 +66,27 @@ func TestDataSurvivesReopen(t *testing.T) {
 	}
 }
 
+func TestManualEntrySurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "manual.db")
+	db := open(t, path)
+	svc := service.New(db)
+	q, err := svc.Create(ctx, 10, 0, "Lab", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddNamed(ctx, q.ID, "Анна Петрова"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open(t, path).Queue(ctx, q.ID)
+	if err != nil || len(got.Entries) != 1 || got.Entries[0].ManualName != "Анна Петрова" {
+		t.Fatalf("manual roster after reopening: %+v, %v", got, err)
+	}
+}
+
 func TestRandomQueueSurvivesReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "random.db")
@@ -120,23 +142,26 @@ func TestRandomQueueSurvivesReopen(t *testing.T) {
 func TestUpgradeFromVersion4KeepsRandomRoster(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "queue.db")
-	old := open(t, path)
-	q, err := old.CreateQueue(ctx, model.Queue{Phase: 2, Entries: []model.Entry{{UserID: 7}}})
+	old, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := old.db.Exec(`PRAGMA user_version = 4`); err != nil {
+	if _, err := old.Exec(strings.Join(migrations[:4], "\n") + `
+		INSERT INTO queues (id, chat_id, name, created_by, created_at, phase) VALUES (1, 10, 'Lab', 1, 0, 2);
+		INSERT INTO entries (queue_id, pos, user_id) VALUES (1, 0, 7);
+		PRAGMA user_version = 4;
+	`); err != nil {
 		t.Fatal(err)
 	}
 	if err := old.Close(); err != nil {
 		t.Fatal(err)
 	}
-	got, err := open(t, path).Queue(ctx, q.ID)
+	got, err := open(t, path).Queue(ctx, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Phase != model.QueueSignup || !slices.Equal(got.Entries, q.Entries) {
-		t.Fatalf("migrated queue: %+v, want signup phase with %v", got, q.Entries)
+	if got.Phase != model.QueueSignup || !slices.Equal(got.Entries, []model.Entry{{UserID: 7}}) {
+		t.Fatalf("migrated queue: %+v, want signup phase with user 7", got)
 	}
 }
 

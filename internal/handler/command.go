@@ -1,6 +1,9 @@
 package handler
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // parseCommand splits a command message into its name and arguments
 //
@@ -14,7 +17,10 @@ func parseCommand(text, botUsername string) (name, args string, ok bool) {
 		return "", "", false
 	}
 
-	cmd, args, _ := strings.Cut(rest, " ")
+	cmd := rest
+	if i := strings.IndexFunc(rest, unicode.IsSpace); i >= 0 {
+		cmd, args = rest[:i], rest[i:]
+	}
 	name, target, addressed := strings.Cut(cmd, "@")
 	if addressed && !strings.EqualFold(target, botUsername) {
 		return "", "", false

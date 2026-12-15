@@ -16,6 +16,10 @@ type Storage interface {
 	// "@" and ignoring case. It returns model.ErrNotFound if no known user
 	// has it.
 	UserByUsername(ctx context.Context, username string) (model.User, error)
+	// SetChatMember records observed membership for a known user, or removes it.
+	SetChatMember(ctx context.Context, chatID, userID int64, present bool) error
+	// ChatMembers returns observed member IDs in ascending order.
+	ChatMembers(ctx context.Context, chatID int64) ([]int64, error)
 
 	// CreateQueue assigns a new ID and returns the stored queue.
 	CreateQueue(ctx context.Context, q model.Queue) (model.Queue, error)
@@ -24,6 +28,9 @@ type Storage interface {
 	// UpdateQueue replaces the stored queue, entries included.
 	// It returns model.ErrNotFound if the queue does not exist.
 	UpdateQueue(ctx context.Context, q model.Queue) error
+	// CloseQueues closes distinct queue IDs atomically. If any target is
+	// missing or already closed, it leaves all targets unchanged.
+	CloseQueues(ctx context.Context, ids []int64) error
 	// OpenQueues returns the queues of a chat's topic that are not closed,
 	// oldest first. threadID is 0 for a group without topics.
 	OpenQueues(ctx context.Context, chatID int64, threadID int) ([]model.Queue, error)

@@ -74,6 +74,20 @@ var migrations = []string{
 	`
 	UPDATE queues SET phase = 1 WHERE phase = 2;
 	`,
+
+	// 6: participants can be added by name without a Telegram account ID.
+	`
+	ALTER TABLE entries ADD COLUMN manual_name TEXT NOT NULL DEFAULT '';
+	`,
+
+	// 7: members seen by the bot are scoped to the chat they were seen in.
+	`
+	CREATE TABLE observed_chat_members (
+		chat_id INTEGER NOT NULL,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (chat_id, user_id)
+	);
+	`,
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
