@@ -22,7 +22,7 @@ func TestBoardLayout(t *testing.T) {
 		{"📋 Все очереди"},
 	}
 
-	rows := Board(42).InlineKeyboard
+	rows := Board(model.Queue{ID: 42}).InlineKeyboard
 	if len(rows) != len(want) {
 		t.Fatalf("%d rows, want %d", len(rows), len(want))
 	}
@@ -44,7 +44,7 @@ func TestBoardButtonsDecode(t *testing.T) {
 	const queueID = 42
 
 	seen := make(map[callbacks.Action]bool)
-	for _, row := range Board(queueID).InlineKeyboard {
+	for _, row := range Board(model.Queue{ID: queueID}).InlineKeyboard {
 		for _, btn := range row {
 			id, a, err := callbacks.Decode(btn.CallbackData)
 			if err != nil {
@@ -90,5 +90,40 @@ func TestIndex(t *testing.T) {
 func TestIndexEmpty(t *testing.T) {
 	if kb := Index(nil); kb == nil || len(kb.InlineKeyboard) != 0 {
 		t.Errorf("Index(nil) = %+v, want an empty keyboard", kb)
+	}
+}
+
+func TestRandomBoardButtons(t *testing.T) {
+	tests := []struct {
+		phase model.QueuePhase
+		want  map[callbacks.Action]string
+	}{
+		{model.QueueSignup, map[callbacks.Action]string{
+			callbacks.Signup: "Записаться", callbacks.CancelSignup: "Отменить запись",
+			callbacks.PublishDraw: "Перемешать и опубликовать",
+		}},
+		{model.QueuePublished, map[callbacks.Action]string{
+			callbacks.Join: "Записаться", callbacks.Leave: "Выйти", callbacks.Where: "Где я?",
+		}},
+	}
+	for _, tt := range tests {
+		for _, row := range Board(model.Queue{ID: 42, Phase: tt.phase}).InlineKeyboard {
+			for _, b := range row {
+				id, a, err := callbacks.Decode(b.CallbackData)
+				if err != nil || id != 42 {
+					t.Fatalf("phase %d: unexpected callback %q", tt.phase, b.CallbackData)
+				}
+				if a == callbacks.All {
+					continue
+				}
+				if b.Text != tt.want[a] {
+					t.Fatalf("phase %d: action %s has unexpected label %q", tt.phase, a, b.Text)
+				}
+				delete(tt.want, a)
+			}
+		}
+		if len(tt.want) != 0 {
+			t.Errorf("phase %d: missing buttons %v", tt.phase, tt.want)
+		}
 	}
 }

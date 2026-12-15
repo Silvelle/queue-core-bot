@@ -22,7 +22,7 @@ import (
 var _ storage.Storage = (*Storage)(nil)
 
 // queueColumns is the column list scanQueue expects, in its order.
-const queueColumns = `id, chat_id, thread_id, name, board_msg_id, created_by, created_at, closed`
+const queueColumns = `id, chat_id, thread_id, name, board_msg_id, created_by, created_at, closed, phase`
 
 type Storage struct {
 	db *sql.DB
@@ -103,12 +103,54 @@ func (s *Storage) UserByUsername(ctx context.Context, username string) (model.Us
 	return u, nil
 }
 
+func (s *Storage) SetChatMember(ctx context.Context, chatID, userID int64, present bool) error {
+	if !present {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM observed_chat_members WHERE chat_id = ? AND user_id = ?`, chatID, userID)
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		INSERT INTO observed_chat_members (chat_id, user_id)
+		SELECT ?, id FROM users WHERE id = ?
+		ON CONFLICT (chat_id, user_id) DO NOTHING`, chatID, userID)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		var id int64
+		err := s.db.QueryRowContext(ctx, `SELECT id FROM users WHERE id = ?`, userID).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return model.ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *Storage) ChatMembers(ctx context.Context, chatID int64) ([]int64, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT user_id FROM observed_chat_members WHERE chat_id = ? ORDER BY user_id`, chatID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
 func (s *Storage) CreateQueue(ctx context.Context, q model.Queue) (model.Queue, error) {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO queues (chat_id, thread_id, name, board_msg_id, created_by, created_at, closed)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed)
+			INSERT INTO queues (chat_id, thread_id, name, board_msg_id, created_by, created_at, closed, phase)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.Phase)
 		if err != nil {
 			return err
 		}
@@ -124,8 +166,17 @@ func (s *Storage) CreateQueue(ctx context.Context, q model.Queue) (model.Queue, 
 }
 
 func (s *Storage) Queue(ctx context.Context, id int64) (model.Queue, error) {
-	q, err := scanQueue(s.db.QueryRowContext(ctx,
-		`SELECT `+queueColumns+` FROM queues WHERE id = ?`, id))
+	// Read the phase and its roster from the same snapshot.
+	var q model.Queue
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		var err error
+		q, err = scanQueue(tx.QueryRowContext(ctx, `SELECT `+queueColumns+` FROM queues WHERE id = ?`, id))
+		if err != nil {
+			return err
+		}
+		q.Entries, err = entries(ctx, tx, id)
+		return err
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Queue{}, model.ErrNotFound
 	}
@@ -133,9 +184,6 @@ func (s *Storage) Queue(ctx context.Context, id int64) (model.Queue, error) {
 		return model.Queue{}, fmt.Errorf("load queue %d: %w", id, err)
 	}
 
-	if q.Entries, err = s.entries(ctx, id); err != nil {
-		return model.Queue{}, fmt.Errorf("load entries of queue %d: %w", id, err)
-	}
 	return q, nil
 }
 
@@ -145,9 +193,9 @@ func (s *Storage) UpdateQueue(ctx context.Context, q model.Queue) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE queues
-			SET chat_id = ?, thread_id = ?, name = ?, board_msg_id = ?, created_by = ?, created_at = ?, closed = ?
+			SET chat_id = ?, thread_id = ?, name = ?, board_msg_id = ?, created_by = ?, created_at = ?, closed = ?, phase = ?
 			WHERE id = ?`,
-			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.ID)
+			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.Phase, q.ID)
 		if err != nil {
 			return err
 		}
@@ -173,12 +221,56 @@ func (s *Storage) UpdateQueue(ctx context.Context, q model.Queue) error {
 	return nil
 }
 
+func (s *Storage) CloseQueues(ctx context.Context, ids []int64) error {
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		for _, id := range ids {
+			res, err := tx.ExecContext(ctx, `UPDATE queues SET closed = TRUE WHERE id = ? AND NOT closed`, id)
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				var exists int
+				err := tx.QueryRowContext(ctx, `SELECT 1 FROM queues WHERE id = ?`, id).Scan(&exists)
+				if errors.Is(err, sql.ErrNoRows) {
+					return model.ErrNotFound
+				}
+				if err != nil {
+					return err
+				}
+				return model.ErrQueueClosed
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("close queues: %w", err)
+	}
+	return nil
+}
+
 func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([]model.Queue, error) {
-	rows, err := s.db.QueryContext(ctx,
+	var out []model.Queue
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		var err error
+		out, err = openQueues(ctx, tx, chatID, threadID)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+	}
+	return out, nil
+}
+
+func openQueues(ctx context.Context, tx *sql.Tx, chatID int64, threadID int) ([]model.Queue, error) {
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+queueColumns+` FROM queues WHERE chat_id = ? AND thread_id = ? AND NOT closed ORDER BY id`,
 		chatID, threadID)
 	if err != nil {
-		return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+		return nil, err
 	}
 
 	var out []model.Queue
@@ -186,12 +278,11 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 		q, err := scanQueue(rows)
 		if err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+			return nil, err
 		}
 		out = append(out, q)
 	}
-	// Close before loading entries: with one connection, the entries query
-	// would otherwise wait for these rows forever.
+	// Finish the metadata query before loading rosters in the same snapshot.
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
@@ -200,7 +291,7 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 	}
 
 	for i := range out {
-		if out[i].Entries, err = s.entries(ctx, out[i].ID); err != nil {
+		if out[i].Entries, err = entries(ctx, tx, out[i].ID); err != nil {
 			return nil, fmt.Errorf("load entries of queue %d: %w", out[i].ID, err)
 		}
 	}
@@ -208,9 +299,9 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 }
 
 // entries loads a queue's entries in their order.
-func (s *Storage) entries(ctx context.Context, queueID int64) ([]model.Entry, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT user_id, joined_at
+func entries(ctx context.Context, tx *sql.Tx, queueID int64) ([]model.Entry, error) {
+	rows, err := tx.QueryContext(ctx, `
+		SELECT user_id, joined_at, manual_name
 		FROM entries WHERE queue_id = ?
 		ORDER BY pos`, queueID)
 	if err != nil {
@@ -224,7 +315,7 @@ func (s *Storage) entries(ctx context.Context, queueID int64) ([]model.Entry, er
 			e      model.Entry
 			joined int64
 		)
-		if err := rows.Scan(&e.UserID, &joined); err != nil {
+		if err := rows.Scan(&e.UserID, &joined, &e.ManualName); err != nil {
 			return nil, err
 		}
 		e.JoinedAt = fromUnix(joined)
@@ -238,9 +329,9 @@ func (s *Storage) entries(ctx context.Context, queueID int64) ([]model.Entry, er
 func insertEntries(ctx context.Context, tx *sql.Tx, queueID int64, entries []model.Entry) error {
 	for pos, e := range entries {
 		_, err := tx.ExecContext(ctx, `
-			INSERT INTO entries (queue_id, pos, user_id, joined_at)
-			VALUES (?, ?, ?, ?)`,
-			queueID, pos, e.UserID, toUnix(e.JoinedAt))
+			INSERT INTO entries (queue_id, pos, user_id, joined_at, manual_name)
+			VALUES (?, ?, ?, ?, ?)`,
+			queueID, pos, e.UserID, toUnix(e.JoinedAt), e.ManualName)
 		if err != nil {
 			return err
 		}
@@ -273,7 +364,7 @@ func scanQueue(row scanner) (model.Queue, error) {
 		q       model.Queue
 		created int64
 	)
-	err := row.Scan(&q.ID, &q.ChatID, &q.ThreadID, &q.Name, &q.BoardMsgID, &q.CreatedBy, &created, &q.Closed)
+	err := row.Scan(&q.ID, &q.ChatID, &q.ThreadID, &q.Name, &q.BoardMsgID, &q.CreatedBy, &created, &q.Closed, &q.Phase)
 	q.CreatedAt = fromUnix(created)
 	return q, err
 }

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"strconv"
 	"strings"
@@ -38,20 +39,40 @@ func (h *Handler) Register(ctx context.Context) {
 	h.command("start", h.help)
 	h.command("help", h.help)
 	h.groupCommand("new", h.newQueue)
+	h.groupCommand("randomqueue", h.newRandomQueue)
 	h.groupCommand("swap", h.swap)
 	h.groupCommand("add", h.add)
+	h.groupCommand("addname", h.addName)
+	h.groupCommand("addlist", h.addList)
+	h.groupCommand("addall", h.addAll)
 	h.groupCommand("place", h.place)
 	h.groupCommand("delete", h.remove)
 	h.groupCommand("close", h.closeQueue)
 	h.groupCommand("queues", h.queues)
 	h.groupCommand("show", h.show)
 	h.b.RegisterHandler(bot.HandlerTypeCallbackQueryData, "b:", bot.MatchTypePrefix, h.boardPress)
-
-	_, err := h.b.SetMyCommands(ctx, &bot.SetMyCommandsParams{
-		Commands: menuCommands,
+	// Commands have their own handlers. Learn users from other group messages
+	// Telegram delivers, without storing the message or replying to it.
+	h.b.RegisterHandlerMatchFunc(func(update *models.Update) bool {
+		return update.Message != nil && isGroup(update.Message.Chat)
+	}, func(ctx context.Context, _ *bot.Bot, update *models.Update) {
+		h.observeGroupMessage(ctx, update.Message)
 	})
-	if err != nil {
-		log.Printf("set bot commands: %v", err)
+
+	// Telegram prefers a group or admin menu over the default menu. Update
+	// those scopes too so a previously configured list doesn't hide new commands.
+	for _, scope := range []models.BotCommandScope{
+		&models.BotCommandScopeDefault{},
+		&models.BotCommandScopeAllGroupChats{},
+		&models.BotCommandScopeAllChatAdministrators{},
+	} {
+		ok, err := h.b.SetMyCommands(ctx, &bot.SetMyCommandsParams{
+			Commands: menuCommands,
+			Scope:    scope,
+		})
+		if err != nil || !ok {
+			log.Printf("set bot commands for %T: ok=%t, err=%v", scope, ok, err)
+		}
 	}
 }
 
@@ -61,11 +82,15 @@ func (h *Handler) Register(ctx context.Context) {
 // first: phones cut long lines off.
 var menuCommands = []models.BotCommand{
 	{Command: "new", Description: "Создать очередь. Напишите название: /new Практика 4"},
-	{Command: "add", Description: "Добавить человека: @имя или ID, затем место (без места — в конец). /add @username 3"},
+	{Command: "randomqueue", Description: "Создать очередь с жеребьёвкой: /randomqueue Практика 4"},
+	{Command: "add", Description: "Добавить человека: /add @имя или ответом на сообщение. Выбрать очередь: /add @имя #7"},
+	{Command: "addname", Description: "Добавить по имени без Telegram ID: /addname Анна Петрова #7"},
+	{Command: "addlist", Description: "Добавить список имён и ID: /addlist #7 Анна Петрова, 123456789"},
+	{Command: "addall", Description: "Добавить всех известных боту участников этого чата: /addall #7"},
 	{Command: "place", Description: "Переставить человека: номер, @имя или ID, затем место (без места — в конец). /place 7 3"},
 	{Command: "swap", Description: "Поменяться местами: /swap 5 — вы и №5, /swap 1 3 — №1 и №3"},
 	{Command: "delete", Description: "Убрать человека из очереди: номер, @имя или ID. /delete 4"},
-	{Command: "close", Description: "Закрыть очередь. Напишите название: /close Практика 4"},
+	{Command: "close", Description: "Закрыть одну или несколько очередей: /close #1 #3"},
 	{Command: "queues", Description: "Список открытых очередей"},
 	{Command: "show", Description: "Показать доску очереди внизу чата: /show Практика 4"},
 	{Command: "help", Description: "Как пользоваться ботом"},
@@ -82,7 +107,9 @@ func (h *Handler) command(name string, f func(ctx context.Context, msg *models.M
 	}
 	h.b.RegisterHandlerMatchFunc(match, func(ctx context.Context, _ *bot.Bot, update *models.Update) {
 		msg := update.Message
-		if msg.From != nil {
+		if isGroup(msg.Chat) {
+			h.observeGroupMessage(ctx, msg)
+		} else if msg.From != nil {
 			h.saveUser(ctx, *msg.From)
 		}
 		_, args, _ := parseCommand(msg.Text, h.botUsername)
@@ -111,12 +138,28 @@ func (h *Handler) help(ctx context.Context, msg *models.Message, _ string) {
 }
 
 func (h *Handler) newQueue(ctx context.Context, msg *models.Message, name string) {
+	h.createQueue(ctx, msg, name, false)
+}
+
+func (h *Handler) newRandomQueue(ctx context.Context, msg *models.Message, name string) {
+	if msg.SenderChat != nil {
+		h.reply(ctx, msg, "Создайте очередь от своего имени, чтобы потом провести жеребьёвку.")
+		return
+	}
+	h.createQueue(ctx, msg, name, true)
+}
+
+func (h *Handler) createQueue(ctx context.Context, msg *models.Message, name string, random bool) {
+	create, usage := h.svc.Create, newUsageText
+	if random {
+		create, usage = h.svc.CreateRandom, randomQueueUsageText
+	}
 	if name == "" {
-		h.reply(ctx, msg, newUsageText)
+		h.reply(ctx, msg, usage)
 		return
 	}
 
-	q, err := h.svc.Create(ctx, msg.Chat.ID, topicOf(msg), name, msg.From.ID)
+	q, err := create(ctx, msg.Chat.ID, topicOf(msg), name, msg.From.ID)
 	if err != nil {
 		h.replyError(ctx, msg, "create queue", err)
 		return
@@ -127,13 +170,16 @@ func (h *Handler) newQueue(ctx context.Context, msg *models.Message, name string
 		h.replyError(ctx, msg, "draw new board", err)
 		return
 	}
-	board, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q.ID))
+	board, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q))
 	if err != nil {
 		log.Printf("post board of queue %d: %v", q.ID, err)
 		return
 	}
 	if err := h.svc.SetBoardMessage(ctx, q.ID, board.ID); err != nil {
 		log.Printf("remember board of queue %d: %v", q.ID, err)
+	} else {
+		// The roster or display number can change while Telegram posts it.
+		h.redraw.Schedule(q.ID)
 	}
 }
 
@@ -142,7 +188,7 @@ func (h *Handler) newQueue(ctx context.Context, msg *models.Message, name string
 // by position or user ID. Swapping others is allowed, so every swap is
 // announced in the chat.
 func (h *Handler) swap(ctx context.Context, msg *models.Message, _ string) {
-	args, ok := h.mentionArgs(ctx, msg)
+	args, target, ok := h.mutationArgs(ctx, msg)
 	if !ok {
 		return
 	}
@@ -152,7 +198,7 @@ func (h *Handler) swap(ctx context.Context, msg *models.Message, _ string) {
 		return
 	}
 
-	q, ok := h.commandQueue(ctx, msg, "", true, "")
+	q, ok := h.mutationQueue(ctx, msg, target)
 	if !ok {
 		return
 	}
@@ -180,7 +226,7 @@ func (h *Handler) swap(ctx context.Context, msg *models.Message, _ string) {
 // user ID, out of the queue, for example after their defense. Anyone can
 // do it, so it's announced in the chat.
 func (h *Handler) remove(ctx context.Context, msg *models.Message, _ string) {
-	args, ok := h.mentionArgs(ctx, msg)
+	args, target, ok := h.mutationArgs(ctx, msg)
 	if !ok {
 		return
 	}
@@ -190,7 +236,7 @@ func (h *Handler) remove(ctx context.Context, msg *models.Message, _ string) {
 		return
 	}
 
-	q, ok := h.commandQueue(ctx, msg, "", true, "")
+	q, ok := h.mutationQueue(ctx, msg, target)
 	if !ok {
 		return
 	}
@@ -204,7 +250,11 @@ func (h *Handler) remove(ctx context.Context, msg *models.Message, _ string) {
 		return
 	}
 	h.redraw.Schedule(q.ID)
-	h.reply(ctx, msg, removedText(q.Name, render.Name(names, res.UserID), res.From))
+	name := res.ManualName
+	if name == "" {
+		name = render.Name(names, res.UserID)
+	}
+	h.reply(ctx, msg, removedText(q.Name, name, res.From))
 }
 
 // place handles /place <who> [position]: it moves someone already in the
@@ -213,7 +263,7 @@ func (h *Handler) remove(ctx context.Context, msg *models.Message, _ string) {
 // like /swap, so it's always announced in the chat. Adding someone new is
 // /add.
 func (h *Handler) place(ctx context.Context, msg *models.Message, _ string) {
-	args, ok := h.mentionArgs(ctx, msg)
+	args, target, ok := h.mutationArgs(ctx, msg)
 	if !ok {
 		return
 	}
@@ -228,7 +278,7 @@ func (h *Handler) place(ctx context.Context, msg *models.Message, _ string) {
 		return
 	}
 
-	q, ok := h.commandQueue(ctx, msg, "", true, "")
+	q, ok := h.mutationQueue(ctx, msg, target)
 	if !ok {
 		return
 	}
@@ -246,9 +296,10 @@ func (h *Handler) place(ctx context.Context, msg *models.Message, _ string) {
 // at that position, or at the end by default. who is a user ID or a
 // mention; or the command replies to the person's message, and then only
 // the position is given, if any. Anyone can add anyone in the chat, so it's
-// announced.
+// announced. A #number or "| <name>" suffix selects the queue, so a reply can
+// identify the person even when multiple queues are open.
 func (h *Handler) add(ctx context.Context, msg *models.Message, _ string) {
-	args, ok := h.mentionArgs(ctx, msg)
+	args, target, ok := h.mutationArgs(ctx, msg)
 	if !ok {
 		return
 	}
@@ -261,7 +312,7 @@ func (h *Handler) add(ctx context.Context, msg *models.Message, _ string) {
 	// A reply to someone's message names them, so only the position is
 	// left in the command.
 	if person, replied := repliedPerson(msg); replied {
-		h.saveUser(ctx, *person)
+		h.rememberMember(ctx, msg.Chat.ID, *person)
 		nums = append([]int64{person.ID}, nums...)
 	}
 	if len(nums) < 1 || len(nums) > 2 {
@@ -274,7 +325,7 @@ func (h *Handler) add(ctx context.Context, msg *models.Message, _ string) {
 		return
 	}
 
-	q, ok := h.commandQueue(ctx, msg, "", true, "")
+	q, ok := h.mutationQueue(ctx, msg, target)
 	if !ok {
 		return
 	}
@@ -292,7 +343,57 @@ func (h *Handler) add(ctx context.Context, msg *models.Message, _ string) {
 	h.redraw.Schedule(q.ID)
 
 	// The names are looked up after adding, so the new person has a name.
-	h.reply(ctx, msg, placedText(q.Name, render.Name(h.namesFor(ctx, q.ID), res.UserID), res))
+	name := render.Name(h.namesFor(ctx, q.ID), res.UserID)
+	if q.Phase != model.QueueOrdinary {
+		h.reply(ctx, msg, randomAddedText(q.Name, name))
+		return
+	}
+	h.reply(ctx, msg, placedText(q.Name, name, res))
+}
+
+func (h *Handler) mutationArgs(ctx context.Context, msg *models.Message) (args, target string, ok bool) {
+	text, target, ok := splitQueueTarget(msg.Text)
+	if !ok {
+		h.reply(ctx, msg, queueTargetUsageText)
+		return "", "", false
+	}
+	command := *msg
+	command.Text = text
+	args, ok = h.mentionArgs(ctx, &command)
+	return args, target, ok
+}
+
+func (h *Handler) addName(ctx context.Context, msg *models.Message, _ string) {
+	command, target, ok := splitQueueTarget(msg.Text)
+	if !ok {
+		h.reply(ctx, msg, queueTargetUsageText)
+		return
+	}
+	_, name, _ := parseCommand(command, h.botUsername)
+	if name == "" {
+		h.reply(ctx, msg, addNameUsageText)
+		return
+	}
+	q, ok := h.mutationQueue(ctx, msg, target)
+	if !ok {
+		return
+	}
+	if _, err := h.svc.AddNamed(ctx, q.ID, name); err != nil {
+		h.replyError(ctx, msg, "add by name", err)
+		return
+	}
+	h.redraw.Schedule(q.ID)
+	h.reply(ctx, msg, fmt.Sprintf("%s: %s добавлен(а) вручную в конец списка.", q.Name, name))
+}
+
+func (h *Handler) mutationQueue(ctx context.Context, msg *models.Message, target string) (model.Queue, bool) {
+	command := *msg
+	if target != "" {
+		// The reply can identify a person, but an explicit target selects
+		// the queue even when the reply is to a different board.
+		command.ReplyToMessage = nil
+	}
+	return h.commandQueue(ctx, &command, target, true, queueTargetUsageText)
 }
 
 // whoAndPlace reads "<who> [position]". Without a position it's AtEnd; an
@@ -330,7 +431,13 @@ func (h *Handler) learnMember(ctx context.Context, chatID, userID int64) bool {
 	if !ok {
 		return false
 	}
-	h.saveUser(ctx, u)
+	if u.IsBot {
+		return h.saveUser(ctx, u)
+	}
+	if !h.saveUser(ctx, u) {
+		return false
+	}
+	h.setObservedMember(ctx, chatID, u.ID, true)
 	return true
 }
 
@@ -383,25 +490,6 @@ func topicOf(msg *models.Message) int {
 	return 0
 }
 
-// closeQueue handles /close <name>, or /close sent as a reply to a board.
-// The board stays in the chat, marked closed; its buttons stay too and
-// answer that the queue is closed.
-func (h *Handler) closeQueue(ctx context.Context, msg *models.Message, name string) {
-	q, ok := h.commandQueue(ctx, msg, name, false, closeUsageText)
-	if !ok {
-		return
-	}
-
-	if err := h.svc.Close(ctx, q.ID); err != nil {
-		h.replyError(ctx, msg, "close queue", err)
-		return
-	}
-	if err := h.drawBoard(ctx, q.ID); err != nil {
-		log.Printf("redraw closed board of queue %d: %v", q.ID, err)
-	}
-	h.reply(ctx, msg, closedText(q.Name))
-}
-
 // commandQueue finds the queue a command is about, see pickQueue. If there
 // is none, it explains why in the chat and returns false.
 func (h *Handler) commandQueue(ctx context.Context, msg *models.Message, name string, onlyOne bool, usage string) (model.Queue, bool) {
@@ -425,7 +513,11 @@ func (h *Handler) commandQueue(ctx context.Context, msg *models.Message, name st
 
 func (h *Handler) boardPress(ctx context.Context, _ *bot.Bot, update *models.Update) {
 	cq := update.CallbackQuery
-	h.saveUser(ctx, cq.From)
+	if msg := cq.Message.Message; msg != nil && isGroup(msg.Chat) {
+		h.rememberMember(ctx, msg.Chat.ID, cq.From)
+	} else {
+		h.saveUser(ctx, cq.From)
+	}
 
 	queueID, action, err := callbacks.Decode(cq.Data)
 	if err != nil {
@@ -449,7 +541,7 @@ func (h *Handler) boardPress(ctx context.Context, _ *bot.Bot, update *models.Upd
 	}
 
 	ans := h.act(ctx, q, cq.From.ID, action)
-	h.toast(ctx, cq, ans.text)
+	h.answerPress(ctx, cq, ans.text, ans.alert)
 	if ans.redraw {
 		h.redraw.Schedule(queueID)
 	}
@@ -475,7 +567,8 @@ func (h *Handler) showPress(ctx context.Context, cq *models.CallbackQuery, q mod
 
 // answer is how the bot responds to a board button.
 type answer struct {
-	text string
+	text  string
+	alert bool
 	// redraw is set when the queue changed and its board needs redrawing.
 	redraw bool
 }
@@ -488,6 +581,15 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 		err  error
 	)
 	switch action {
+	case callbacks.Signup:
+		err = h.svc.SetSignup(ctx, q.ID, userID, true)
+		text = "Вы записались на жеребьёвку."
+	case callbacks.CancelSignup:
+		err = h.svc.SetSignup(ctx, q.ID, userID, false)
+		text = "Запись отменена."
+	case callbacks.PublishDraw:
+		err = h.svc.PublishDraw(ctx, q.ID, userID)
+		text = "Очередь сформирована."
 	case callbacks.Join:
 		pos, err = h.svc.Join(ctx, q.ID, userID)
 		text = joinedText(pos)
@@ -498,6 +600,9 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 		pos, err = h.svc.ToEnd(ctx, q.ID, userID)
 		text = toEndText(pos)
 	case callbacks.Where:
+		if q.AwaitingDraw() && !q.Closed {
+			return answer{text: errorTexts[model.ErrDrawPending]}
+		}
 		return answer{text: whereText(q.Position(userID), len(q.Entries))}
 	case callbacks.All:
 		// Same as /queues: the list of the topic's queues.
@@ -508,7 +613,12 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 	}
 
 	if err != nil {
-		return answer{text: h.userError(err, "queue %d, action %q, user %d", q.ID, action, userID)}
+		return answer{
+			text:  h.userError(err, "queue %d, action %q, user %d", q.ID, action, userID),
+			alert: errors.Is(err, model.ErrNotQueueCreator),
+			// Recover a board that wasn't edited before a bot restart.
+			redraw: action == callbacks.PublishDraw && errors.Is(err, model.ErrDrawPublished),
+		}
 	}
 	return answer{text: text, redraw: true}
 }
@@ -538,7 +648,7 @@ func (h *Handler) drawBoard(ctx context.Context, queueID int64) error {
 		MessageID:   q.BoardMsgID,
 		Text:        text,
 		ParseMode:   models.ParseModeHTML,
-		ReplyMarkup: keyboard.Board(q.ID),
+		ReplyMarkup: keyboard.Board(q),
 	})
 	// Telegram refuses an edit that changes nothing, for example when
 	// someone joined and left before the redraw. That's not a problem.
@@ -553,10 +663,23 @@ func (h *Handler) boardText(ctx context.Context, q model.Queue) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return render.Board(q, names), nil
+	number := 0
+	if !q.Closed {
+		open, err := h.svc.OpenQueues(ctx, q.ChatID, q.ThreadID)
+		if err != nil {
+			return "", err
+		}
+		for i, candidate := range open {
+			if candidate.ID == q.ID {
+				number = i + 1
+				break
+			}
+		}
+	}
+	return render.Board(q, names, number), nil
 }
 
-func (h *Handler) saveUser(ctx context.Context, u models.User) {
+func (h *Handler) saveUser(ctx context.Context, u models.User) bool {
 	err := h.svc.SaveUser(ctx, model.User{
 		ID:        u.ID,
 		FirstName: u.FirstName,
@@ -566,14 +689,20 @@ func (h *Handler) saveUser(ctx context.Context, u models.User) {
 	if err != nil {
 		log.Printf("save user %d: %v", u.ID, err)
 	}
+	return err == nil
 }
 
 // toast answers a button press with a short text only the presser sees. An
 // empty text just stops the button's loading spinner.
 func (h *Handler) toast(ctx context.Context, cq *models.CallbackQuery, text string) {
+	h.answerPress(ctx, cq, text, false)
+}
+
+func (h *Handler) answerPress(ctx context.Context, cq *models.CallbackQuery, text string, alert bool) {
 	_, err := h.b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 		CallbackQueryID: cq.ID,
 		Text:            text,
+		ShowAlert:       alert,
 	})
 	if err != nil {
 		log.Printf("answer button press: %v", err)

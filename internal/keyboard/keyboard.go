@@ -14,18 +14,35 @@ import (
 //	[ + Записаться ]  [ Выйти ]
 //	[ В конец ]       [ Где я? ]
 //	[     📋 Все очереди      ]
-func Board(queueID int64) *models.InlineKeyboardMarkup {
+func Board(q model.Queue) *models.InlineKeyboardMarkup {
 	b := func(text string, a callbacks.Action) models.InlineKeyboardButton {
-		return models.InlineKeyboardButton{Text: text, CallbackData: callbacks.Encode(queueID, a)}
+		return models.InlineKeyboardButton{Text: text, CallbackData: callbacks.Encode(q.ID, a)}
 	}
 
-	return &models.InlineKeyboardMarkup{
-		InlineKeyboard: [][]models.InlineKeyboardButton{
+	all := []models.InlineKeyboardButton{b("📋 Все очереди", callbacks.All)}
+	var rows [][]models.InlineKeyboardButton
+	switch q.Phase {
+	case model.QueueSignup:
+		rows = [][]models.InlineKeyboardButton{
+			{b("Записаться", callbacks.Signup), b("Отменить запись", callbacks.CancelSignup)},
+			{b("Перемешать и опубликовать", callbacks.PublishDraw)},
+		}
+	case model.QueuePublished:
+		rows = [][]models.InlineKeyboardButton{
+			{b("Записаться", callbacks.Join), b("Выйти", callbacks.Leave)},
+			{b("Где я?", callbacks.Where)},
+		}
+	default:
+		rows = [][]models.InlineKeyboardButton{
 			{b("+ Записаться", callbacks.Join), b("Выйти", callbacks.Leave)},
 			{b("В конец", callbacks.ToEnd), b("Где я?", callbacks.Where)},
-			{b("📋 Все очереди", callbacks.All)},
-		},
+		}
 	}
+
+	if q.Closed && q.Phase != model.QueueOrdinary {
+		rows = nil
+	}
+	return &models.InlineKeyboardMarkup{InlineKeyboard: append(rows, all)}
 }
 
 // Index returns the buttons under the chat's list of queues: one per

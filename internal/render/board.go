@@ -22,28 +22,56 @@ func Name(names map[int64]string, id int64) string {
 
 // Board returns the text of a queue board, in Telegram's HTML format.
 // names maps user IDs to the names to show, see Name.
+// number is the position among the topic's open queues, or 0 if closed.
 //
-//	<b>Практика 4</b>
+//	<b>#7 Практика 4</b>
 //	В очереди: 2
 //
 //	1. Михаил Петров
 //	2. Иван
-func Board(q model.Queue, names map[int64]string) string {
+func Board(q model.Queue, names map[int64]string, number int) string {
 	var t text
-	t.write("<b>" + html.EscapeString(q.Name) + "</b>")
+	if q.Phase != model.QueueOrdinary {
+		t.write("🎲 ")
+	}
+	t.write("<b>")
+	if number > 0 && !q.Closed {
+		t.write(fmt.Sprintf("#%d ", number))
+	}
+	t.write(html.EscapeString(q.Name) + "</b>")
 	if q.Closed {
 		t.write(" (закрыта)")
 	}
-	t.write(fmt.Sprintf("\nВ очереди: %d", len(q.Entries)))
+	switch q.Phase {
+	case model.QueueSignup:
+		if !q.Closed {
+			t.write(" — запись открыта")
+			t.write("\nМеста определяются жеребьёвкой")
+		}
+		t.write(fmt.Sprintf("\nЗаписались: %d", len(q.Entries)))
+	case model.QueuePublished:
+		if !q.Closed {
+			t.write(" — очередь сформирована")
+		}
+		t.write(fmt.Sprintf("\nВ очереди: %d", len(q.Entries)))
+	default:
+		t.write(fmt.Sprintf("\nВ очереди: %d", len(q.Entries)))
+	}
 
 	if len(q.Entries) == 0 {
-		t.write("\n\nПока никого. Нажмите «+ Записаться».")
+		if q.Phase == model.QueueOrdinary {
+			t.write("\n\nПока никого. Нажмите «+ Записаться».")
+		}
 		return t.b.String()
 	}
 
 	lines := make([]string, len(q.Entries))
 	for i, e := range q.Entries {
-		lines[i] = fmt.Sprintf("%d. %s", i+1, escapedName(names, e.UserID))
+		name := escapedName(names, e.UserID)
+		if e.ManualName != "" {
+			name = html.EscapeString(e.ManualName) + " (вручную)"
+		}
+		lines[i] = fmt.Sprintf("%d. %s", i+1, name)
 	}
 	t.write("\n")
 	t.list(lines)

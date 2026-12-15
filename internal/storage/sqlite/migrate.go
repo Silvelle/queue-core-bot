@@ -64,6 +64,30 @@ var migrations = []string{
 	DELETE FROM entries WHERE done;
 	CREATE INDEX queues_by_topic ON queues (chat_id, thread_id, closed);
 	`,
+
+	// 4: random queues have a signup, confirmation and published phase.
+	`
+	ALTER TABLE queues ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
+	`,
+
+	// 5: remove the confirmation phase, keeping its current roster.
+	`
+	UPDATE queues SET phase = 1 WHERE phase = 2;
+	`,
+
+	// 6: participants can be added by name without a Telegram account ID.
+	`
+	ALTER TABLE entries ADD COLUMN manual_name TEXT NOT NULL DEFAULT '';
+	`,
+
+	// 7: members seen by the bot are scoped to the chat they were seen in.
+	`
+	CREATE TABLE observed_chat_members (
+		chat_id INTEGER NOT NULL,
+		user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		PRIMARY KEY (chat_id, user_id)
+	);
+	`,
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {

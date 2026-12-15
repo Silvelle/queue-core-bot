@@ -5,6 +5,7 @@ package storagetest
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +24,9 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Storage) {
 		{"Users", testUsers},
 		{"UserNotFound", testUserNotFound},
 		{"UserByUsername", testUserByUsername},
+		{"ChatMembers", testChatMembers},
 		{"QueueLifecycle", testQueueLifecycle},
+		{"CloseQueuesAtomic", testCloseQueuesAtomic},
 		{"QueueNotFound", testQueueNotFound},
 		{"QueueRoundTrip", testQueueRoundTrip},
 		{"UpdateReplacesEntries", testUpdateReplacesEntries},
@@ -35,6 +38,62 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Storage) {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.fn(t, newStore(t))
 		})
+	}
+}
+
+func testChatMembers(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []int64{7, 8, 9} {
+		check(s.SaveUser(ctx, model.User{ID: id}))
+	}
+	check(s.SetChatMember(ctx, 10, 9, true))
+	check(s.SetChatMember(ctx, 10, 7, true))
+	check(s.SetChatMember(ctx, 10, 7, true))
+	check(s.SetChatMember(ctx, 20, 8, true))
+	got, err := s.ChatMembers(ctx, 10)
+	check(err)
+	if !slices.Equal(got, []int64{7, 9}) {
+		t.Fatalf("members of chat 10: %v", got)
+	}
+	check(s.SetChatMember(ctx, 10, 7, false))
+	got, err = s.ChatMembers(ctx, 10)
+	check(err)
+	if !slices.Equal(got, []int64{9}) {
+		t.Fatalf("members after departure: %v", got)
+	}
+}
+
+func testCloseQueuesAtomic(t *testing.T, s storage.Storage) {
+	ctx := context.Background()
+	first, err := s.CreateQueue(ctx, model.Queue{ChatID: 10, Name: "First", Entries: []model.Entry{{UserID: 7}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.CreateQueue(ctx, model.Queue{ChatID: 10, Name: "Second"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CloseQueues(ctx, []int64{first.ID, second.ID + 1}); !errors.Is(err, model.ErrNotFound) {
+		t.Fatalf("close with missing queue: %v", err)
+	}
+	open, err := s.OpenQueues(ctx, 10, 0)
+	if err != nil || len(open) != 2 {
+		t.Fatalf("failed batch changed open queues: %v, %v", open, err)
+	}
+	if err := s.CloseQueues(ctx, []int64{first.ID, second.ID}); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{first.ID, second.ID} {
+		got, err := s.Queue(ctx, id)
+		if err != nil || !got.Closed || (id == first.ID && len(got.Entries) != 1) {
+			t.Fatalf("closed queue %d: %+v, %v", id, got, err)
+		}
 	}
 }
 

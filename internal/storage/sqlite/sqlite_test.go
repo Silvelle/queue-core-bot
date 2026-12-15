@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -61,6 +63,105 @@ func TestDataSurvivesReopen(t *testing.T) {
 	}
 	if u, err := second.User(ctx, 1); err != nil || u.FirstName != "Anna" {
 		t.Errorf("after reopening: user = %+v, %v, want Anna", u, err)
+	}
+}
+
+func TestManualEntrySurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "manual.db")
+	db := open(t, path)
+	svc := service.New(db)
+	q, err := svc.Create(ctx, 10, 0, "Lab", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.AddNamed(ctx, q.ID, "Анна Петрова"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open(t, path).Queue(ctx, q.ID)
+	if err != nil || len(got.Entries) != 1 || got.Entries[0].ManualName != "Анна Петрова" {
+		t.Fatalf("manual roster after reopening: %+v, %v", got, err)
+	}
+}
+
+func TestRandomQueueSurvivesReopen(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "random.db")
+	db := open(t, path)
+	svc := service.New(db)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	restart := func() {
+		check(db.Close())
+		db = open(t, path)
+		svc = service.New(db)
+	}
+
+	q, err := svc.CreateRandom(ctx, 10, 3, "Lab", 1)
+	check(err)
+	check(svc.SetSignup(ctx, q.ID, 5, true))
+	restart()
+	q, err = svc.Queue(ctx, q.ID)
+	check(err)
+	if q.Phase != model.QueueSignup || len(q.Entries) != 1 || q.Entries[0].UserID != 5 {
+		t.Fatalf("advance signup after reopen: %+v", q)
+	}
+	for _, id := range []int64{2, 3} {
+		check(svc.SetSignup(ctx, q.ID, id, true))
+	}
+	restart()
+	check(svc.PublishDraw(ctx, q.ID, 1))
+	draw, err := svc.Queue(ctx, q.ID)
+	check(err)
+	if draw.Phase != model.QueuePublished || len(draw.Entries) != 3 || draw.Position(5) == 0 {
+		t.Fatalf("draw after reopen: %+v", draw)
+	}
+	restart()
+	if err := svc.PublishDraw(ctx, q.ID, 1); !errors.Is(err, model.ErrDrawPublished) {
+		t.Fatalf("second publish after reopen: %v", err)
+	}
+	pos, err := svc.Join(ctx, q.ID, 4)
+	check(err)
+	if pos != 4 {
+		t.Fatalf("late join position: %d, want 4", pos)
+	}
+	after, err := svc.Queue(ctx, q.ID)
+	check(err)
+	if len(after.Entries) != 4 || !slices.Equal(after.Entries[:3], draw.Entries) {
+		t.Fatalf("published order changed: %v, want prefix %v", after.Entries, draw.Entries)
+	}
+}
+
+func TestUpgradeFromVersion4KeepsRandomRoster(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "queue.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.Exec(strings.Join(migrations[:4], "\n") + `
+		INSERT INTO queues (id, chat_id, name, created_by, created_at, phase) VALUES (1, 10, 'Lab', 1, 0, 2);
+		INSERT INTO entries (queue_id, pos, user_id) VALUES (1, 0, 7);
+		PRAGMA user_version = 4;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := open(t, path).Queue(ctx, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Phase != model.QueueSignup || !slices.Equal(got.Entries, []model.Entry{{UserID: 7}}) {
+		t.Fatalf("migrated queue: %+v, want signup phase with user 7", got)
 	}
 }
 
