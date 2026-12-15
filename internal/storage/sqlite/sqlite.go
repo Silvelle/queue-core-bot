@@ -22,7 +22,7 @@ import (
 var _ storage.Storage = (*Storage)(nil)
 
 // queueColumns is the column list scanQueue expects, in its order.
-const queueColumns = `id, chat_id, thread_id, name, board_msg_id, created_by, created_at, closed`
+const queueColumns = `id, chat_id, thread_id, name, board_msg_id, created_by, created_at, closed, phase`
 
 type Storage struct {
 	db *sql.DB
@@ -106,9 +106,9 @@ func (s *Storage) UserByUsername(ctx context.Context, username string) (model.Us
 func (s *Storage) CreateQueue(ctx context.Context, q model.Queue) (model.Queue, error) {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
-			INSERT INTO queues (chat_id, thread_id, name, board_msg_id, created_by, created_at, closed)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed)
+			INSERT INTO queues (chat_id, thread_id, name, board_msg_id, created_by, created_at, closed, phase)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.Phase)
 		if err != nil {
 			return err
 		}
@@ -124,8 +124,17 @@ func (s *Storage) CreateQueue(ctx context.Context, q model.Queue) (model.Queue, 
 }
 
 func (s *Storage) Queue(ctx context.Context, id int64) (model.Queue, error) {
-	q, err := scanQueue(s.db.QueryRowContext(ctx,
-		`SELECT `+queueColumns+` FROM queues WHERE id = ?`, id))
+	// Read the phase and its roster from the same snapshot.
+	var q model.Queue
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		var err error
+		q, err = scanQueue(tx.QueryRowContext(ctx, `SELECT `+queueColumns+` FROM queues WHERE id = ?`, id))
+		if err != nil {
+			return err
+		}
+		q.Entries, err = entries(ctx, tx, id)
+		return err
+	})
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Queue{}, model.ErrNotFound
 	}
@@ -133,9 +142,6 @@ func (s *Storage) Queue(ctx context.Context, id int64) (model.Queue, error) {
 		return model.Queue{}, fmt.Errorf("load queue %d: %w", id, err)
 	}
 
-	if q.Entries, err = s.entries(ctx, id); err != nil {
-		return model.Queue{}, fmt.Errorf("load entries of queue %d: %w", id, err)
-	}
 	return q, nil
 }
 
@@ -145,9 +151,9 @@ func (s *Storage) UpdateQueue(ctx context.Context, q model.Queue) error {
 	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `
 			UPDATE queues
-			SET chat_id = ?, thread_id = ?, name = ?, board_msg_id = ?, created_by = ?, created_at = ?, closed = ?
+			SET chat_id = ?, thread_id = ?, name = ?, board_msg_id = ?, created_by = ?, created_at = ?, closed = ?, phase = ?
 			WHERE id = ?`,
-			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.ID)
+			q.ChatID, q.ThreadID, q.Name, q.BoardMsgID, q.CreatedBy, toUnix(q.CreatedAt), q.Closed, q.Phase, q.ID)
 		if err != nil {
 			return err
 		}
@@ -174,11 +180,24 @@ func (s *Storage) UpdateQueue(ctx context.Context, q model.Queue) error {
 }
 
 func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([]model.Queue, error) {
-	rows, err := s.db.QueryContext(ctx,
+	var out []model.Queue
+	err := inTx(ctx, s.db, func(tx *sql.Tx) error {
+		var err error
+		out, err = openQueues(ctx, tx, chatID, threadID)
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+	}
+	return out, nil
+}
+
+func openQueues(ctx context.Context, tx *sql.Tx, chatID int64, threadID int) ([]model.Queue, error) {
+	rows, err := tx.QueryContext(ctx,
 		`SELECT `+queueColumns+` FROM queues WHERE chat_id = ? AND thread_id = ? AND NOT closed ORDER BY id`,
 		chatID, threadID)
 	if err != nil {
-		return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+		return nil, err
 	}
 
 	var out []model.Queue
@@ -186,12 +205,11 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 		q, err := scanQueue(rows)
 		if err != nil {
 			_ = rows.Close()
-			return nil, fmt.Errorf("list open queues of chat %d: %w", chatID, err)
+			return nil, err
 		}
 		out = append(out, q)
 	}
-	// Close before loading entries: with one connection, the entries query
-	// would otherwise wait for these rows forever.
+	// Finish the metadata query before loading rosters in the same snapshot.
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
@@ -200,7 +218,7 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 	}
 
 	for i := range out {
-		if out[i].Entries, err = s.entries(ctx, out[i].ID); err != nil {
+		if out[i].Entries, err = entries(ctx, tx, out[i].ID); err != nil {
 			return nil, fmt.Errorf("load entries of queue %d: %w", out[i].ID, err)
 		}
 	}
@@ -208,8 +226,8 @@ func (s *Storage) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 }
 
 // entries loads a queue's entries in their order.
-func (s *Storage) entries(ctx context.Context, queueID int64) ([]model.Entry, error) {
-	rows, err := s.db.QueryContext(ctx, `
+func entries(ctx context.Context, tx *sql.Tx, queueID int64) ([]model.Entry, error) {
+	rows, err := tx.QueryContext(ctx, `
 		SELECT user_id, joined_at
 		FROM entries WHERE queue_id = ?
 		ORDER BY pos`, queueID)
@@ -273,7 +291,7 @@ func scanQueue(row scanner) (model.Queue, error) {
 		q       model.Queue
 		created int64
 	)
-	err := row.Scan(&q.ID, &q.ChatID, &q.ThreadID, &q.Name, &q.BoardMsgID, &q.CreatedBy, &created, &q.Closed)
+	err := row.Scan(&q.ID, &q.ChatID, &q.ThreadID, &q.Name, &q.BoardMsgID, &q.CreatedBy, &created, &q.Closed, &q.Phase)
 	q.CreatedAt = fromUnix(created)
 	return q, err
 }

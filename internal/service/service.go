@@ -106,6 +106,10 @@ func (s *Service) OpenQueues(ctx context.Context, chatID int64, threadID int) ([
 // Create opens a new queue in a chat's topic. Names are trimmed and must be
 // unique among the topic's open queues, ignoring case.
 func (s *Service) Create(ctx context.Context, chatID int64, threadID int, name string, createdBy int64) (model.Queue, error) {
+	return s.create(ctx, chatID, threadID, name, createdBy, model.QueueOrdinary)
+}
+
+func (s *Service) create(ctx context.Context, chatID int64, threadID int, name string, createdBy int64, phase model.QueuePhase) (model.Queue, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || utf8.RuneCountInString(name) > maxNameLen {
 		return model.Queue{}, model.ErrInvalidName
@@ -130,6 +134,7 @@ func (s *Service) Create(ctx context.Context, chatID int64, threadID int, name s
 		Name:      name,
 		CreatedBy: createdBy,
 		CreatedAt: s.now(),
+		Phase:     phase,
 	})
 }
 
@@ -146,6 +151,9 @@ func (s *Service) SetBoardMessage(ctx context.Context, queueID int64, msgID int)
 // Join adds the user to the end of the queue and returns their position.
 func (s *Service) Join(ctx context.Context, queueID, userID int64) (int, error) {
 	q, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.AwaitingDraw() {
+			return model.ErrDrawPending
+		}
 		if index(q, userID) >= 0 {
 			return model.ErrAlreadyJoined
 		}
@@ -162,6 +170,9 @@ func (s *Service) Join(ctx context.Context, queueID, userID int64) (int, error) 
 // They can join again later.
 func (s *Service) Leave(ctx context.Context, queueID, userID int64) error {
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.AwaitingDraw() {
+			return model.ErrDrawPending
+		}
 		i := index(q, userID)
 		if i < 0 {
 			return model.ErrNotInQueue
@@ -175,6 +186,9 @@ func (s *Service) Leave(ctx context.Context, queueID, userID int64) error {
 // ToEnd moves the user behind everyone else and returns their new position.
 func (s *Service) ToEnd(ctx context.Context, queueID, userID int64) (int, error) {
 	q, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.Phase != model.QueueOrdinary {
+			return model.ErrRandomOrder
+		}
 		i := index(q, userID)
 		if i < 0 {
 			return model.ErrNotInQueue
@@ -203,6 +217,9 @@ type Swapped struct {
 func (s *Service) SwapWithPosition(ctx context.Context, queueID, userID int64, pos int) (Swapped, error) {
 	var res Swapped
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.Phase != model.QueueOrdinary {
+			return model.ErrRandomOrder
+		}
 		if pos < 1 || pos > len(q.Entries) {
 			return model.ErrInvalidPosition
 		}
@@ -231,6 +248,9 @@ func (s *Service) Swap(ctx context.Context, queueID, a, b int64) (Swapped, error
 }
 
 func swap(q *model.Queue, userID, targetID int64) (Swapped, error) {
+	if q.Phase != model.QueueOrdinary {
+		return Swapped{}, model.ErrRandomOrder
+	}
 	if userID == targetID {
 		return Swapped{}, model.ErrSelfSwap
 	}
@@ -258,6 +278,9 @@ type Removed struct {
 func (s *Service) Remove(ctx context.Context, queueID, who int64) (Removed, error) {
 	var res Removed
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.AwaitingDraw() {
+			return model.ErrDrawPending
+		}
 		userID := resolve(q, who)
 		i := index(q, userID)
 		if i < 0 {
@@ -291,6 +314,9 @@ const AtEnd = 0
 func (s *Service) Place(ctx context.Context, queueID, who int64, to int) (Placed, error) {
 	var res Placed
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.Phase != model.QueueOrdinary {
+			return model.ErrRandomOrder
+		}
 		userID := resolve(q, who)
 		i := index(q, userID)
 		if i < 0 {
@@ -323,6 +349,9 @@ func (s *Service) Place(ctx context.Context, queueID, who int64, to int) (Placed
 func (s *Service) Add(ctx context.Context, queueID, userID int64, to int) (Placed, error) {
 	var res Placed
 	_, err := s.update(ctx, queueID, func(q *model.Queue) error {
+		if q.Phase != model.QueueOrdinary {
+			return model.ErrRandomOrder
+		}
 		if index(q, userID) >= 0 {
 			return model.ErrTargetInQueue
 		}
@@ -369,6 +398,9 @@ func (s *Service) SaveUser(ctx context.Context, u model.User) error {
 // Names returns the full name of everyone in the queue, for drawing the
 // board. Users the bot never saw are left out.
 func (s *Service) Names(ctx context.Context, q model.Queue) (map[int64]string, error) {
+	if q.AwaitingDraw() {
+		return nil, nil
+	}
 	names := make(map[int64]string, len(q.Entries))
 	for _, e := range q.Entries {
 		u, err := s.store.User(ctx, e.UserID)

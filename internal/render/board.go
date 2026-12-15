@@ -30,14 +30,33 @@ func Name(names map[int64]string, id int64) string {
 //	2. Иван
 func Board(q model.Queue, names map[int64]string) string {
 	var t text
+	if q.Phase != model.QueueOrdinary {
+		t.write("🎲 ")
+	}
 	t.write("<b>" + html.EscapeString(q.Name) + "</b>")
 	if q.Closed {
 		t.write(" (закрыта)")
 	}
+	switch q.Phase {
+	case model.QueueSignup:
+		if !q.Closed {
+			t.write(" — запись открыта")
+			t.write(fmt.Sprintf("\nЗаписались: %d", len(q.Entries)))
+			t.write("\nМеста определятся жеребьёвкой. Если планы изменились, отмените запись.")
+		}
+		return t.b.String()
+	case model.QueuePublished:
+		if !q.Closed {
+			t.write(" — порядок опубликован")
+			t.write("\nНе успели записаться? Можно встать в конец.")
+		}
+	}
 	t.write(fmt.Sprintf("\nВ очереди: %d", len(q.Entries)))
 
 	if len(q.Entries) == 0 {
-		t.write("\n\nПока никого. Нажмите «+ Записаться».")
+		if q.Phase == model.QueueOrdinary {
+			t.write("\n\nПока никого. Нажмите «+ Записаться».")
+		}
 		return t.b.String()
 	}
 

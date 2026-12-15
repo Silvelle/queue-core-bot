@@ -64,11 +64,18 @@ func (h *Handler) repostBoard(ctx context.Context, queueID int64) error {
 		return err
 	}
 
-	sent, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q.ID))
+	sent, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q))
 	if err != nil {
 		return err
 	}
-	return h.svc.SetBoardMessage(ctx, q.ID, sent.ID)
+	if err := h.svc.SetBoardMessage(ctx, q.ID, sent.ID); err != nil {
+		return err
+	}
+	if q.Phase != model.QueueOrdinary {
+		// The phase may have changed while Telegram posted this copy.
+		h.redraw.Schedule(q.ID)
+	}
+	return nil
 }
 
 // send posts a board or a list of queues: HTML text with buttons, see

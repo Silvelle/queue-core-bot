@@ -27,11 +27,15 @@ const (
 	// Show posts the queue's board again at the bottom of the chat. It's
 	// pressed from the list of queues, not from the board itself.
 	Show Action = "s"
+
+	Signup       Action = "signup"
+	CancelSignup Action = "cancel_signup"
+	PublishDraw  Action = "draw"
 )
 
 func (a Action) valid() bool {
 	switch a {
-	case Join, Leave, ToEnd, Where, All, Show:
+	case Join, Leave, ToEnd, Where, All, Show, Signup, CancelSignup, PublishDraw:
 		return true
 	}
 	return false

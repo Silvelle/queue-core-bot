@@ -64,6 +64,16 @@ var migrations = []string{
 	DELETE FROM entries WHERE done;
 	CREATE INDEX queues_by_topic ON queues (chat_id, thread_id, closed);
 	`,
+
+	// 4: random queues have a signup, confirmation and published phase.
+	`
+	ALTER TABLE queues ADD COLUMN phase INTEGER NOT NULL DEFAULT 0;
+	`,
+
+	// 5: remove the confirmation phase, keeping its current roster.
+	`
+	UPDATE queues SET phase = 1 WHERE phase = 2;
+	`,
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {

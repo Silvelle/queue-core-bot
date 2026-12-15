@@ -38,6 +38,7 @@ func (h *Handler) Register(ctx context.Context) {
 	h.command("start", h.help)
 	h.command("help", h.help)
 	h.groupCommand("new", h.newQueue)
+	h.groupCommand("randomqueue", h.newRandomQueue)
 	h.groupCommand("swap", h.swap)
 	h.groupCommand("add", h.add)
 	h.groupCommand("place", h.place)
@@ -61,6 +62,7 @@ func (h *Handler) Register(ctx context.Context) {
 // first: phones cut long lines off.
 var menuCommands = []models.BotCommand{
 	{Command: "new", Description: "Создать очередь. Напишите название: /new Практика 4"},
+	{Command: "randomqueue", Description: "Создать очередь с жеребьёвкой: /randomqueue Практика 4"},
 	{Command: "add", Description: "Добавить человека: @имя или ID, затем место (без места — в конец). /add @username 3"},
 	{Command: "place", Description: "Переставить человека: номер, @имя или ID, затем место (без места — в конец). /place 7 3"},
 	{Command: "swap", Description: "Поменяться местами: /swap 5 — вы и №5, /swap 1 3 — №1 и №3"},
@@ -111,12 +113,28 @@ func (h *Handler) help(ctx context.Context, msg *models.Message, _ string) {
 }
 
 func (h *Handler) newQueue(ctx context.Context, msg *models.Message, name string) {
+	h.createQueue(ctx, msg, name, false)
+}
+
+func (h *Handler) newRandomQueue(ctx context.Context, msg *models.Message, name string) {
+	if msg.SenderChat != nil {
+		h.reply(ctx, msg, "Создайте очередь от своего имени, чтобы потом провести жеребьёвку.")
+		return
+	}
+	h.createQueue(ctx, msg, name, true)
+}
+
+func (h *Handler) createQueue(ctx context.Context, msg *models.Message, name string, random bool) {
+	create, usage := h.svc.Create, newUsageText
+	if random {
+		create, usage = h.svc.CreateRandom, randomQueueUsageText
+	}
 	if name == "" {
-		h.reply(ctx, msg, newUsageText)
+		h.reply(ctx, msg, usage)
 		return
 	}
 
-	q, err := h.svc.Create(ctx, msg.Chat.ID, topicOf(msg), name, msg.From.ID)
+	q, err := create(ctx, msg.Chat.ID, topicOf(msg), name, msg.From.ID)
 	if err != nil {
 		h.replyError(ctx, msg, "create queue", err)
 		return
@@ -127,13 +145,16 @@ func (h *Handler) newQueue(ctx context.Context, msg *models.Message, name string
 		h.replyError(ctx, msg, "draw new board", err)
 		return
 	}
-	board, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q.ID))
+	board, err := h.send(ctx, q.ChatID, q.ThreadID, text, keyboard.Board(q))
 	if err != nil {
 		log.Printf("post board of queue %d: %v", q.ID, err)
 		return
 	}
 	if err := h.svc.SetBoardMessage(ctx, q.ID, board.ID); err != nil {
 		log.Printf("remember board of queue %d: %v", q.ID, err)
+	} else if random {
+		// A button can be pressed before the new message ID is stored.
+		h.redraw.Schedule(q.ID)
 	}
 }
 
@@ -396,9 +417,7 @@ func (h *Handler) closeQueue(ctx context.Context, msg *models.Message, name stri
 		h.replyError(ctx, msg, "close queue", err)
 		return
 	}
-	if err := h.drawBoard(ctx, q.ID); err != nil {
-		log.Printf("redraw closed board of queue %d: %v", q.ID, err)
-	}
+	h.redraw.Schedule(q.ID)
 	h.reply(ctx, msg, closedText(q.Name))
 }
 
@@ -449,7 +468,7 @@ func (h *Handler) boardPress(ctx context.Context, _ *bot.Bot, update *models.Upd
 	}
 
 	ans := h.act(ctx, q, cq.From.ID, action)
-	h.toast(ctx, cq, ans.text)
+	h.answerPress(ctx, cq, ans.text, ans.alert)
 	if ans.redraw {
 		h.redraw.Schedule(queueID)
 	}
@@ -475,7 +494,8 @@ func (h *Handler) showPress(ctx context.Context, cq *models.CallbackQuery, q mod
 
 // answer is how the bot responds to a board button.
 type answer struct {
-	text string
+	text  string
+	alert bool
 	// redraw is set when the queue changed and its board needs redrawing.
 	redraw bool
 }
@@ -488,6 +508,15 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 		err  error
 	)
 	switch action {
+	case callbacks.Signup:
+		err = h.svc.SetSignup(ctx, q.ID, userID, true)
+		text = "Вы записались на жеребьёвку."
+	case callbacks.CancelSignup:
+		err = h.svc.SetSignup(ctx, q.ID, userID, false)
+		text = "Запись отменена."
+	case callbacks.PublishDraw:
+		err = h.svc.PublishDraw(ctx, q.ID, userID)
+		text = "Порядок очереди опубликован."
 	case callbacks.Join:
 		pos, err = h.svc.Join(ctx, q.ID, userID)
 		text = joinedText(pos)
@@ -498,6 +527,9 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 		pos, err = h.svc.ToEnd(ctx, q.ID, userID)
 		text = toEndText(pos)
 	case callbacks.Where:
+		if q.AwaitingDraw() && !q.Closed {
+			return answer{text: errorTexts[model.ErrDrawPending]}
+		}
 		return answer{text: whereText(q.Position(userID), len(q.Entries))}
 	case callbacks.All:
 		// Same as /queues: the list of the topic's queues.
@@ -508,7 +540,12 @@ func (h *Handler) act(ctx context.Context, q model.Queue, userID int64, action c
 	}
 
 	if err != nil {
-		return answer{text: h.userError(err, "queue %d, action %q, user %d", q.ID, action, userID)}
+		return answer{
+			text:  h.userError(err, "queue %d, action %q, user %d", q.ID, action, userID),
+			alert: errors.Is(err, model.ErrNotQueueCreator),
+			// Recover a board that wasn't edited before a bot restart.
+			redraw: action == callbacks.PublishDraw && errors.Is(err, model.ErrDrawPublished),
+		}
 	}
 	return answer{text: text, redraw: true}
 }
@@ -538,7 +575,7 @@ func (h *Handler) drawBoard(ctx context.Context, queueID int64) error {
 		MessageID:   q.BoardMsgID,
 		Text:        text,
 		ParseMode:   models.ParseModeHTML,
-		ReplyMarkup: keyboard.Board(q.ID),
+		ReplyMarkup: keyboard.Board(q),
 	})
 	// Telegram refuses an edit that changes nothing, for example when
 	// someone joined and left before the redraw. That's not a problem.
@@ -571,9 +608,14 @@ func (h *Handler) saveUser(ctx context.Context, u models.User) {
 // toast answers a button press with a short text only the presser sees. An
 // empty text just stops the button's loading spinner.
 func (h *Handler) toast(ctx context.Context, cq *models.CallbackQuery, text string) {
+	h.answerPress(ctx, cq, text, false)
+}
+
+func (h *Handler) answerPress(ctx context.Context, cq *models.CallbackQuery, text string, alert bool) {
 	_, err := h.b.AnswerCallbackQuery(ctx, &bot.AnswerCallbackQueryParams{
 		CallbackQueryID: cq.ID,
 		Text:            text,
+		ShowAlert:       alert,
 	})
 	if err != nil {
 		log.Printf("answer button press: %v", err)
